@@ -6,7 +6,7 @@
 ;; Version: 1.0.0
 ;; Package-Requires: ((emacs "26.1") (rg "2.3.0") (transient "0.3.7"))
 ;; Keywords: tools, convenience
-;; URL:
+;; URL: https://github.com/davidkidd/task-find/
 
 ;; This file is NOT part of GNU Emacs.
 
