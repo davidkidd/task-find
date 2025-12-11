@@ -40,10 +40,10 @@ Clone the repo somewhere or copy the file, then:
 An annotation has:
 
 - An uppercase category: 
-  Example: TODO, FIXME, HACK
+  - Examples: `TODO`, `FIXME`, `HACK`
 - Optional comma-separated tags, in square brackets, after category (no space): 
-  TODO[bob, urgent]
-  HACK[pathfinding]
+  - `TODO[bob, urgent]`
+  - `HACK[pathfinding]`
 - Tags are case insensitive.
 
 ### Searching
@@ -108,7 +108,7 @@ A saved search stores:
  'and)
  ```
  
-Note the `re:` prefix on the second tag. This indicates that regex tag search.
+Note the `re:` prefix on the second tag. This indicates that the tag should be treated as a regular expression.
 
 ---
 
