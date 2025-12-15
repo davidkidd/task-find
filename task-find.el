@@ -1,7 +1,6 @@
 ;;; task-find.el --- Project task search and highlighting -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2025  David Kidd
-
 ;; Author: David Kidd <david@backstrip.net>
 ;; Version: 1.0.0
 ;; Package-Requires: ((emacs "26.1") (rg "2.3.0") (transient "0.3.7"))
@@ -88,7 +87,12 @@ Each element has the form:
 - CATEGORY : A string matching one of `task-find-categories',
              or \"ALL\"/\"\" meaning all categories.
 - TAG-MODE : Either `and' or `or'.
-- TAGS     : Raw comma-separated tag string, as typed in the menu.
+- TAGS     : Raw tag expression string as typed in the menu.
+
+TAGS may be either:
+  - comma-separated tags, e.g. \"urgent,bob,!alice,re:^BUG-[0-9]+\", OR
+  - block-regex mode: \"blockre:<PCRE2>\" which matches the entire
+    tag block content (inside [...]) as one string.
 
 You can edit this via `M-x customize-group RET task-find RET'."
   :type '(repeat
@@ -98,7 +102,7 @@ You can edit this via `M-x customize-group RET task-find RET'."
                 (choice :tag "Tag mode"
                         (const :tag "AND (all tags must match)" and)
                         (const :tag "OR (any tag may match)" or))
-                (string :tag "Tags (comma-separated)")))
+                (string :tag "Tags (comma-separated, or blockre:<expr>)")))
   :group 'task-find)
 
 (defun task-find--saved-search-labels ()
@@ -127,12 +131,31 @@ Signals a `user-error' if LABEL is not found."
         'all
       cat)))
 
+(defun task-find--negated-tag-p (s)
+  "Return non-nil if tag S is negated with a leading !."
+  (and (stringp s)
+       (string-prefix-p "!" s)
+       (> (length s) 1)))
+
+(defun task-find--strip-negation (s)
+  "Remove leading ! from tag S."
+  (if (task-find--negated-tag-p s)
+      (substring s 1)
+    s))
+
+(defun task-find--block-regex-p (s)
+  "Return non-nil if S selects block-regex mode via a leading \"blockre:\"."
+  (and (stringp s)
+       (string-prefix-p "blockre:" (string-trim-left s))))
+
+(defun task-find--extract-block-regex (s)
+  "Extract the raw block regex from S after \"blockre:\"."
+  (string-trim (substring (string-trim-left s) (length "blockre:"))))
+
 (defun task-find--set-categories (sym value)
   "Setter for `task-find-categories' that also rebuilds the menu.
 SYM is the custom variable and VALUE is its new value."
   (set-default sym value)
-  ;; Only rebuild after both the transient command and the helper
-  ;; function are defined, to avoid load-order issues.
   (when (and (fboundp 'task-find-menu)
              (fboundp 'task-find--rebuild-menu-categories))
     (task-find--rebuild-menu-categories)))
@@ -145,22 +168,7 @@ Categories must be uppercase for syntax highlighting to work."
   :set #'task-find--set-categories)
 
 (defcustom task-find-highlight-scope 'comments-only
-  "Where `task-find-mode' should apply highlighting.
-
-Possible values:
-
-  - `comments-and-docstrings'
-       Highlight only inside comments and docstrings.
-
-  - `comments-only'
-       Highlight only inside comments (not strings/docstrings).
-
-  - `everywhere'
-       Highlight anywhere in the buffer.
-
-  - `custom'
-       Call `task-find-highlight-custom-predicate' at point to
-       decide whether to highlight."
+  "Where `task-find-hl-mode' should apply highlighting."
   :type '(choice
           (const :tag "Comments and docstrings" comments-and-docstrings)
           (const :tag "Comments only"           comments-only)
@@ -169,13 +177,7 @@ Possible values:
   :group 'task-find)
 
 (defcustom task-find-highlight-custom-predicate nil
-  "Predicate used when `task-find-highlight-scope' is `custom'.
-
-This function is called with point at the match location.  It should
-return non-nil if `task-find-mode' should highlight here.
-
-If nil, and `task-find-highlight-scope' is `custom', highlighting
-falls back to `comments-and-docstrings' behaviour."
+  "Predicate used when `task-find-highlight-scope' is `custom'."
   :type '(choice
           (const :tag "None (use default logic)" nil)
           (function :tag "Predicate function"))
@@ -191,7 +193,9 @@ falls back to `comments-and-docstrings' behaviour."
   "Face for tag content inside square brackets."
   :group 'task-find)
 
+;;; ------------------------------------------------------------------
 ;;; Core search functionality
+;;; ------------------------------------------------------------------
 
 (defun task-find--check-rg ()
   "Ensure ripgrep is available, error if not."
@@ -219,54 +223,113 @@ Tags starting with \"re:\" are interpreted as regular expressions."
   "Return a regex fragment for tag S.
 
 Tags starting with \"re:\" are treated as raw regex (without the prefix).
-Other tags are escaped literally and surrounded with word boundaries so
-they match whole tags inside the bracket list."
+Other tags are escaped literally and surrounded with word boundaries."
   (if (task-find--regex-tag-p s)
-      ;; Raw regex tag: drop the \"re:\" prefix.
       (substring s 3)
-    ;; Literal tag: escape and wrap with word boundaries.
     (format "\\b%s\\b" (task-find--escape-tag s))))
 
 (defun task-find--regex (kind tags &optional and-mode)
   "Build PCRE2 regex for KIND with optional TAGS.
 
-KIND can be a category string, 'all, or a numeric index into
-`task-find-categories'.  TAGS is a comma-separated string.
+Modes:
 
-If AND-MODE is non-nil, *all* tags must appear in the tag list.
-If AND-MODE is nil, *any one* tag is enough (OR mode)."
+1) Block-regex mode:
+   If TAGS begins with \"blockre:\", the remainder is treated as a single
+   PCRE2 regex that is matched against the *entire* tag block content
+   (everything inside the square brackets) as one string.
+
+2) Normal tag mode:
+   - Comma-separated tags.
+   - \"re:\" tags are treated as raw regex fragments.
+   - \"!tag\" negates a tag (must not appear).
+   - AND-MODE non-nil => all positive tags must match.
+     AND-MODE nil     => any positive tag may match.
+
+Negated-only tags (e.g. \"!bob\") match:
+  - items with no tag list at all, AND
+  - items with a tag list that does not contain the negated tag(s)."
   (let* ((cat (cond
                ((eq kind 'all)
                 (format "(?:%s)" (string-join task-find-categories "|")))
                ((stringp kind) kind)
                ((numberp kind) (nth kind task-find-categories))
                (t (error "Unknown kind: %S" kind))))
-         (raw-tags (split-string (or tags "") "," t "[ \t\n\r]+")))
-    (if (null raw-tags)
-        ;; No tags specified: match bare category, with or without a tag list.
-        (format "\\b%s(?:\\[[^]]*\\])?" cat)
-      (let* ((frags (mapcar #'task-find--tag-to-regex raw-tags)))
-        (if and-mode
-            ;; AND mode: chain lookaheads, one per tag.
-            (let ((conds (mapconcat
+         (tags (or tags "")))
+
+    ;; BLOCK-REGEX MODE
+    (if (task-find--block-regex-p tags)
+        (let* ((user (task-find--extract-block-regex tags))
+               (catword (format "\\b%s\\b" cat)))
+          (when (string-empty-p user)
+            (user-error "blockre: requires a non-empty regex"))
+          ;; Apply user regex to the entire tag-block content.
+          (format "%s\\[(?i:%s)\\]" catword user))
+
+      ;; NORMAL TAG MODE
+      (let* ((raw-tags (split-string tags "," t "[ \t\n\r]+"))
+             (pos-tags nil)
+             (neg-tags nil))
+
+        (dolist (tag raw-tags)
+          (if (task-find--negated-tag-p tag)
+              (push (task-find--strip-negation tag) neg-tags)
+            (push tag pos-tags)))
+
+        (setq pos-tags (nreverse pos-tags)
+              neg-tags (nreverse neg-tags))
+
+        (cond
+         ((and (null pos-tags) (null neg-tags))
+          (format "\\b%s(?:\\[[^]]*\\])?" cat))
+
+         (t
+          (let* ((pos-frags (mapcar #'task-find--tag-to-regex pos-tags))
+                 (neg-frags (mapcar #'task-find--tag-to-regex neg-tags))
+                 (neg-lookaheads
+                  (mapconcat
+                   (lambda (frag)
+                     (format "(?![^]]*(?i:%s))" frag))
+                   neg-frags
+                   "")))
+
+            (cond
+             (pos-tags
+              (let ((pos-lookaheads
+                     (if and-mode
+                         (mapconcat
                           (lambda (frag)
                             (format "(?=[^]]*(?i:%s))" frag))
-                          frags
-                          "")))
-              (format "\\b%s\\[%s[^]]*\\]" cat conds))
-          ;; OR mode: a single lookahead with alternation.
-          (let ((alt (string-join frags "|")))
-            (format "\\b%s\\[[^]]*(?i:%s)[^]]*\\]" cat alt)))))))
+                          pos-frags
+                          "")
+                       (format "(?=[^]]*(?i:%s))"
+                               (string-join pos-frags "|")))))
+                (format "\\b%s\\[%s%s[^]]*\\]"
+                        cat
+                        pos-lookaheads
+                        neg-lookaheads)))
+
+             (neg-tags
+              (let ((catword (format "\\b%s\\b" cat)))
+                (format
+                 "(?:%s(?!\\[)|%s\\[%s[^]]*\\])"
+                 catword
+                 catword
+                 neg-lookaheads)))))))))))
+
+(defun task-find--unknown-kind-p (kind)
+  "Return non-nil if KIND refers to a category not present in `task-find-categories'."
+  (cond
+   ((eq kind 'all) nil)
+   ((stringp kind)
+    (and (not (string-equal kind "ALL"))
+         (not (member kind task-find-categories))))
+   ((numberp kind)
+    (not (nth kind task-find-categories)))
+   (t t)))
 
 (defun task-find--run (kind tags and-mode)
-  "Execute ripgrep search for KIND with TAGS using AND-MODE logic.
-
-If KIND refers to a category that is no longer present in
-`task-find-categories', a warning is displayed, but the search
-still runs using KIND as a literal category name."
+  "Execute ripgrep search for KIND with TAGS using AND-MODE logic."
   (task-find--check-rg)
-  ;; Warn if we're using a category that no longer exists in the
-  ;; configured categories (typically from an old saved search).
   (when (task-find--unknown-kind-p kind)
     (display-warning
      'task-find
@@ -284,15 +347,7 @@ still runs using KIND as a literal category name."
 
 ;;;###autoload
 (defun task-find-search (&optional kind tags and-mode)
-  "Search project for task categories.
-
-KIND specifies which category to search (or 'all for all categories).
-TAGS is a comma-separated string of tags to filter by.
-AND-MODE determines if all tags must match (t) or any tag (nil).
-
-Interactively, only KIND is prompted and the search runs with no tag
-filter (TAGS = \"\") and AND-MODE = t.  For tag-based searches or
-AND/OR control, use `task-find-menu'."
+  "Search project for task categories."
   (interactive
    (list
     (let* ((choices (cons "ALL" task-find-categories))
@@ -303,8 +358,6 @@ AND/OR control, use `task-find-menu'."
   (unless kind
     (setq kind 'all))
   (setq tags (or tags ""))
-  ;; If AND-MODE wasn't supplied at all, use the current transient state.
-  ;; This preserves explicit nil (OR) coming from the menu.
   (when (and (not (called-interactively-p 'interactive))
              (eq and-mode nil))
     (setq and-mode task-find--and-mode))
@@ -312,26 +365,24 @@ AND/OR control, use `task-find-menu'."
 
 ;;;###autoload
 (defun task-find-search-saved (label)
-  "Run a saved task search selected by LABEL.
-
-LABEL is chosen from `task-find-saved-searches'."
+  "Run a saved task search selected by LABEL."
   (interactive
    (list
     (let ((labels (task-find--saved-search-labels)))
       (unless labels
-        (user-error
-         "No saved searches configured. Use `M-x customize-group RET task-find RET' to add some."))
+        (user-error "No saved searches configured."))
       (completing-read "Saved search: " labels nil t))))
   (pcase-let* ((`(,cat ,mode ,tags) (task-find--find-saved-search label))
                (kind     (task-find--normalise-saved-kind cat))
                (and-mode (eq mode 'and)))
-    ;; Keep transient state in sync with what we just ran.
     (setq task-find--current-kind kind
           task-find--and-mode     and-mode)
     (task-find--set-tags-from-string tags)
     (task-find--run kind tags and-mode)))
 
+;;; ------------------------------------------------------------------
 ;;; Syntax highlighting
+;;; ------------------------------------------------------------------
 
 (defvar-local task-find--font-lock-regex nil
   "Buffer-local regex matching categories with optional tags.")
@@ -348,73 +399,23 @@ LABEL is chosen from `task-find-saved-searches'."
              (let ((faces (if (listp face) face (list face))))
                (memq 'font-lock-doc-face faces))))))
 
-(defun task-find-run-this (category tags &optional and-mode)
-  "Programmatically run a task-find search.
-
-CATEGORY is the task category to search:
-  - \"ALL\" or nil or the symbol `all' means all categories.
-  - A string like \"TODO\" or \"FIXME\" limits the search to that category.
-
-TAGS is either:
-  - A comma-separated string, e.g. \"urgent,dave,re:^BUG-[0-9]+\".
-  - Or a list of strings, e.g. '(\"urgent\" \"dave\" \"re:^BUG-[0-9]+\").
-
-AND-MODE controls how TAGS are combined:
-  - Non-nil or the symbol `and'  => all tags must match (AND).
-  - Nil or the symbol `or'       => any tag may match (OR).
-
-This function runs the search immediately and shows the *rg* buffer
-like `task-find-search', but without prompting."
-  (let* ((kind (cond
-                ((or (null category)
-                     (eq category 'all)
-                     (and (stringp category)
-                          (string-equal category "ALL")))
-                 'all)
-                ((stringp category) category)
-                (t category))) ;; allow numeric index if someone really wants to
-         (tag-str (cond
-                   ((null tags) "")
-                   ((stringp tags) tags)
-                   ((listp tags) (mapconcat #'identity tags ","))
-                   (t (format "%s" tags))))
-         ;; Normalise AND-MODE: t/'and => AND, nil/'or => OR.
-         (and-mode (cond
-                    ((memq and-mode '(t and)) t)
-                    ((memq and-mode '(nil or)) nil)
-                    (t and-mode))))
-    ;; keep transient state in sync so the menu reflects the last programmatic call
-    (setq task-find--current-kind kind
-          task-find--and-mode     and-mode)
-    (task-find--set-tags-from-string tag-str)
-    (task-find--run kind tag-str and-mode)))
-
 (defun task-find--in-comment-p ()
   "Return non-nil if point is in a comment."
   (nth 4 (syntax-ppss)))
 
 (defun task-find--should-highlight-p ()
-  "Return non-nil if `task-find-mode' should highlight at point.
-
-Respects `task-find-highlight-scope' and
-`task-find-highlight-custom-predicate'."
+  "Return non-nil if `task-find-hl-mode' should highlight at point."
   (pcase task-find-highlight-scope
-    ('comments-and-docstrings
-     (task-find--in-comment-or-doc-p))
-    ('comments-only
-     (task-find--in-comment-p))
-    ('everywhere
-     t)
+    ('comments-and-docstrings (task-find--in-comment-or-doc-p))
+    ('comments-only           (task-find--in-comment-p))
+    ('everywhere              t)
     ('custom
      (cond
       ((functionp task-find-highlight-custom-predicate)
        (funcall task-find-highlight-custom-predicate))
       (t
-       ;; Fallback if user selected `custom' but didn't provide a function.
        (task-find--in-comment-or-doc-p))))
-    (_
-     ;; Safety fallback: behave like default.
-     (task-find--in-comment-or-doc-p))))
+    (_ (task-find--in-comment-or-doc-p))))
 
 (defun task-find--build-font-lock-regex ()
   "Build regex for font-lock highlighting."
@@ -444,10 +445,7 @@ Respects `task-find-highlight-scope' and
 
 ;;;###autoload
 (define-minor-mode task-find-hl-mode
-  "Highlight task categories and their tags.
-
-The scope of highlighting is controlled by
-`task-find-highlight-scope'."
+  "Highlight task categories and their tags."
   :lighter " TaskFind"
   :group 'task-find
   (if task-find-hl-mode
@@ -466,368 +464,92 @@ The scope of highlighting is controlled by
       (task-find-hl-mode 1)))
   :group 'task-find)
 
-;;; Transient interface
+;;; ------------------------------------------------------------------
+;;; Transient state + helpers
+;;; ------------------------------------------------------------------
 
 (defun task-find--kind-to-saved-category (kind)
-  "Convert KIND (as used internally) into a string for saving.
-
-KIND may be 'all, a category string, or a numeric index into
-`task-find-categories'.  Returns a string suitable for the
-CATEGORY field in `task-find-saved-searches'."
+  "Convert KIND into a string for saving."
   (cond
    ((eq kind 'all) "ALL")
    ((stringp kind) kind)
-   ((and (numberp kind)
-         (nth kind task-find-categories))
+   ((and (numberp kind) (nth kind task-find-categories))
     (nth kind task-find-categories))
    (t "ALL")))
 
 (defvar task-find--current-kind 'all
-  "Last task KIND used in `task-find-menu'.
-
-Either 'all, a category string, or a numeric index into
-`task-find-categories'.")
+  "Last task kind used in `task-find-menu'.")
 
 (defvar task-find--current-tags nil
-  "Current tag list used by `task-find-menu'.
-
-A list of strings, or nil for no tag filter.")
-
-(defun task-find-transient-add-category ()
-  "Add a new task category to `task-find-categories' and return to the menu.
-
-The name is normalised to UPPERCASE.  \"ALL\" is reserved and
-cannot be used.  If the category already exists, do nothing and
-just report it."
-  (interactive)
-  (let ((input
-         (condition-case nil
-             (read-string "New category (UPPERCASE, e.g. TODO): ")
-           (quit
-            (message "Category creation cancelled")
-            (transient-setup 'task-find-menu)
-            nil))))
-    (when input
-      (let* ((name (upcase (string-trim input))))
-        (cond
-         ((string-empty-p name)
-          (message "Category name cannot be empty"))
-         ((string-equal name "ALL")
-          (message "\"ALL\" is reserved and cannot be used as a category"))
-         ((member name task-find-categories)
-          (message "Category \"%s\" already exists" name))
-         (t
-          (let ((new-list (append task-find-categories (list name))))
-            (task-find--set-categories 'task-find-categories new-list)
-            (customize-save-variable 'task-find-categories new-list)
-            (message "Added category \"%s\"" name))))))
-    (transient-setup 'task-find-menu)))
-
-(defun task-find-transient-remove-category ()
-  "Remove an existing category from `task-find-categories' and return to the menu.
-
-Prompts with completion over current categories.  If the current
-category is removed, resets selection to ALL."
-  (interactive)
-  (if (null task-find-categories)
-      (progn
-        (message "No categories to remove")
-        (transient-setup 'task-find-menu))
-    (let* ((default (when (and (stringp task-find--current-kind)
-                               (member task-find--current-kind task-find-categories))
-                      task-find--current-kind))
-           (choice
-            (condition-case nil
-                (completing-read
-                 "Remove category: " task-find-categories nil t nil nil default)
-              (quit
-               (message "Category removal cancelled")
-               (transient-setup 'task-find-menu)
-               nil))))
-      (when (and choice (not (string-empty-p choice)))
-        (let ((name (string-trim choice)))
-          (if (not (member name task-find-categories))
-              (message "Category \"%s\" not found" name)
-            (when (yes-or-no-p (format "Really delete category \"%s\"? " name))
-              (let* ((new-list (delete name (copy-sequence task-find-categories))))
-                (task-find--set-categories 'task-find-categories new-list)
-                (customize-save-variable 'task-find-categories new-list)
-                ;; If the current kind referred to this category, or is now
-                ;; an out-of-range index, fall back to ALL.
-                (when (or (and (stringp task-find--current-kind)
-                               (string-equal task-find--current-kind name))
-                          (and (numberp task-find--current-kind)
-                               (>= task-find--current-kind (length new-list))))
-                  (setq task-find--current-kind 'all))
-                (message "Deleted category \"%s\"" name))))))
-      (transient-setup 'task-find-menu))))
+  "Current tag list used by `task-find-menu' (tag mode only).")
 
 (defvar task-find--and-mode t
   "Non-nil means tags are combined with AND, nil means OR.")
 
-(defun task-find--transient-tags-string ()
-  "Return comma-separated tags string from `task-find--current-tags'."
-  (if task-find--current-tags
-      (mapconcat #'identity task-find--current-tags ",")
-    ""))
+(defvar task-find--tag-input-mode 'tag
+  "Tag UI mode for the transient: `tag' or `block'.")
 
-(defun task-find--transient-tags-display ()
-  "Return human-readable tag summary for transient header."
-  (if task-find--current-tags
-      (mapconcat #'identity task-find--current-tags
-                 (if task-find--and-mode " AND " " OR "))
-    "none"))
-
-(defun task-find--unknown-kind-p (kind)
-  "Return non-nil if KIND refers to a category not present in `task-find-categories'.
-
-KIND may be:
-  - 'all                     => never unknown
-  - a category string        => unknown if not in `task-find-categories'
-  - a numeric index          => unknown if out of range
-  - anything else            => treated as unknown."
-  (cond
-   ;; 'all is always valid
-   ((eq kind 'all) nil)
-   ;; strings: unknown if not one of the configured categories (and not ALL)
-   ((stringp kind)
-    (and (not (string-equal kind "ALL"))
-         (not (member kind task-find-categories))))
-   ;; numeric indices: unknown if out of range
-   ((numberp kind)
-    (not (nth kind task-find-categories)))
-   ;; everything else is considered unknown
-   (t t)))
+(defvar task-find--block-expr ""
+  "Raw PCRE2 expression used when in block mode (matches inside [...]).")
 
 (defun task-find--transient-kind-display ()
-  "Return human-readable KIND summary for transient header.
-
-Shows \"(unknown)\" when the currently selected category no
-longer exists in `task-find-categories', but is still referenced
-by a saved search or programmatic call."
+  "Return human-readable KIND summary for transient header."
   (let ((k task-find--current-kind))
     (cond
      ((eq k 'all) "ALL")
      ((numberp k)
       (let ((name (nth k task-find-categories)))
-        (if name
-            name
-          (format "#%d (unknown)" k))))
+        (if name name (format "#%d (unknown)" k))))
      ((stringp k)
       (if (task-find--unknown-kind-p k)
           (format "%s (unknown)" k)
         k))
      (t "ALL"))))
 
-(defun task-find-transient-select-all ()
-  "Select ALL categories as the current kind for `task-find-menu'."
-  (interactive)
-  (setq task-find--current-kind 'all)
-  (message "Category: ALL")
-  (transient-setup 'task-find-menu))
+(defun task-find--transient-tags-string ()
+  "Return the effective TAGS expression for current transient state."
+  (if (eq task-find--tag-input-mode 'block)
+      (if (string-empty-p (string-trim (or task-find--block-expr "")))
+          ""
+        (concat "blockre:" (string-trim task-find--block-expr)))
+    (if task-find--current-tags
+        (mapconcat #'identity task-find--current-tags ",")
+      "")))
+
+(defun task-find--transient-tags-display ()
+  "Return human-readable summary for the transient Tags header."
+  (if (eq task-find--tag-input-mode 'block)
+      (if (string-empty-p (string-trim (or task-find--block-expr "")))
+          "BLOCK: (none)"
+        (format "BLOCK: %s" (string-trim task-find--block-expr)))
+    (if task-find--current-tags
+        (mapconcat #'identity task-find--current-tags
+                   (if task-find--and-mode " AND " " OR "))
+      "none")))
 
 (defun task-find--set-tags-from-string (tags)
-  "Parse TAGS string into `task-find--current-tags'."
-  (let* ((raw (or tags ""))
-         (parts (split-string raw "," t "[ \t\n\r]+")))
-    (setq task-find--current-tags (and parts parts))))
+  "Parse TAGS string into transient state.
+
+If TAGS begins with \"blockre:\", switch to block mode and store the expression.
+Otherwise switch to tag mode and parse comma-separated tags."
+  (let ((raw (string-trim (or tags ""))))
+    (if (task-find--block-regex-p raw)
+        (progn
+          (setq task-find--tag-input-mode 'block)
+          (setq task-find--block-expr (task-find--extract-block-regex raw))
+          (setq task-find--current-tags nil))
+      (setq task-find--tag-input-mode 'tag)
+      (setq task-find--block-expr "")
+      (let ((parts (split-string raw "," t "[ \t\n\r]+")))
+        (setq task-find--current-tags (and parts parts))))))
 
 (defun task-find--search (kind)
-  "Run `task-find-search' for KIND using transient state.
-
-Uses `task-find--current-tags' and `task-find--and-mode'."
+  "Run `task-find-search' for KIND using transient state."
   (when (and (numberp kind)
              (not (nth kind task-find-categories)))
     (user-error "No category configured at index %d" kind))
   (setq task-find--current-kind kind)
-  (let ((tags (task-find--transient-tags-string)))
-    (task-find-search kind tags task-find--and-mode)))
-
-;;; Suffix commands used by transient
-
-(defun task-find-transient-set-tags ()
-  "Set current tag filter via minibuffer.
-
-C-g cancels and returns to the transient menu without changing tags."
-  (interactive)
-  (let* ((current (task-find--transient-tags-string))
-         (input
-          (condition-case nil
-              (read-string
-               "Tags (comma-separated, prefix tag with 're:' for regex, leave empty for no tags): "
-               current)
-            (quit
-             (message "Tag entry cancelled")
-             (transient-setup 'task-find-menu)
-             nil))))
-    ;; If user cancelled with C-g, INPUT is nil and we just return.
-    (when input
-      (task-find--set-tags-from-string input)
-      (message "Tags: %s"
-               (task-find--transient-tags-display))
-      ;; Reopen menu so the tags line updates
-      (transient-setup 'task-find-menu))))
-
-(defun task-find-transient-toggle-and-or ()
-  "Toggle tag combination between AND and OR."
-  (interactive)
-  (setq task-find--and-mode (not task-find--and-mode))
-  (message "Tag mode: %s"
-           (if task-find--and-mode
-               "AND (all tags must match)"
-             "OR (any tag may match)"))
-  ;; Re-open menu with updated header.
-  (transient-setup 'task-find-menu))
-
-(defun task-find-transient-search-all ()
-  "Search using all categories."
-  (interactive)
-  (task-find--search 'all))
-
-(defun task-find-transient-run ()
-  "Run task search using current category and tag settings."
-  (interactive)
-  (let ((kind (or task-find--current-kind 'all)))
-    (task-find--search kind)))
-
-(defun task-find-transient-load-saved ()
-  "Load a saved search into the current transient state.
-
-Prompts for a label from `task-find-saved-searches', then sets
-`task-find--current-kind', `task-find--current-tags', and
-`task-find--and-mode'.  Does not run the search; use RET
-afterwards to execute."
-  (interactive)
-  (let ((labels (task-find--saved-search-labels)))
-    (unless labels
-      (transient-setup 'task-find-menu)
-      (user-error
-       "No saved searches configured. Use `M-x customize-group RET task-find RET' to add some."))
-    (let* ((label (completing-read "Saved search: " labels nil t))
-           (data  (task-find--find-saved-search label)))
-      (pcase-let ((`(,cat ,mode ,tags) data))
-        (setq task-find--current-kind (task-find--normalise-saved-kind cat)
-              task-find--and-mode     (eq mode 'and))
-        (task-find--set-tags-from-string tags)
-        (message "Loaded saved search: %s (category=%s, mode=%s, tags=%s)"
-                 label
-                 (task-find--transient-kind-display)
-                 (if task-find--and-mode "AND" "OR")
-                 (task-find--transient-tags-display))
-        (transient-setup 'task-find-menu)))))
-
-;;;###autoload
-(transient-define-prefix task-find-menu ()
-  "Project task search using `task-find' and transient.
-
-0/1/2/... select which category scope to use.
-RET runs the search with the selected category and current tag settings."
-  ;; ------------------------------------------------------------------
-  ;; CATEGORY
-  ;; ------------------------------------------------------------------
-  ["Category"
-   :description
-   (lambda ()
-     (format "Category: %s"
-             (task-find--transient-kind-display)))
-   ;; 0 = ALL (anchor for dynamic 1–9 insertion)
-   ("0" "ALL"             task-find-transient-select-all)
-   ;; 1–9 are added dynamically by `task-find--rebuild-menu-categories`
-   ;; \"More…\" will also be added dynamically when needed.
-   ("n" "New category"    task-find-transient-add-category)
-   ("r" "Remove category" task-find-transient-remove-category)]
-
-  ;; ------------------------------------------------------------------
-  ;; TAGS
-  ;; ------------------------------------------------------------------
-  ["Tags"
-   :description
-   (lambda ()
-     (format "Tags: %s"
-             (task-find--truncate
-              (task-find--transient-tags-display)
-              20)))
-   ("t" "Add/remove tags" task-find-transient-set-tags)
-   ("&" "Toggle AND/OR"   task-find-transient-toggle-and-or)]
-
-  ;; ------------------------------------------------------------------
-  ;; SAVE / LOAD
-  ;; ------------------------------------------------------------------
-  ["Save/load"
-   ("s" "Save current search" task-find-transient-save-search)
-   ("l" "Load saved search"   task-find-transient-load-saved)
-   ("d" "Delete saved search" task-find-transient-delete-saved-search)]
-
-  ;; ------------------------------------------------------------------
-  ;; RUN
-  ;; ------------------------------------------------------------------
-  ["Run"
-   ("RET"   "Run search"
-    task-find-transient-run)
-   ("M-RET" "Ignore and find all"
-    (lambda ()
-      (interactive)
-      (task-find-search 'all "" t)))])
-
-(defun task-find--rebuild-menu-categories ()
-  "Rebuild numeric category bindings (1–9) for `task-find-menu'.
-
-Also adds or removes the \"More…\" (\"m\") entry depending on
-how many categories exist.  \"More…\" is only shown if there
-are more categories than the numeric shortcuts can cover."
-  ;; Remove existing numeric suffixes.
-  (dolist (key '("1" "2" "3" "4" "5" "6" "7" "8" "9"))
-    (transient-remove-suffix 'task-find-menu key))
-  ;; Remove any existing \"m\" entry; we'll re-add it if needed.
-  (transient-remove-suffix 'task-find-menu "m")
-  ;; Add suffixes for category indices 0–8 (keys 1–9), in order.
-  (let ((max (min 9 (length task-find-categories)))
-        (anchor "0"))  ;; start inserting after \"0\"
-    (dotimes (i max)
-      (let* ((key (number-to-string (1+ i))) ; \"1\"..\"9\"
-             (cmd (intern (format "task-find-transient-select-%d" i))))
-        (transient-append-suffix 'task-find-menu anchor
-          `(,key
-            ""
-            ,cmd
-            :if (lambda ()
-                  (nth ,i task-find-categories))
-            :description (lambda ()
-                           (nth ,i task-find-categories))))
-        ;; next insertion goes after the key we just added
-        (setq anchor key)))
-    ;; Only show \"More…\" when there are *more* categories than
-    ;; the numeric shortcuts can represent.
-    (when (> (length task-find-categories) 9)
-      (transient-append-suffix 'task-find-menu anchor
-        '("m" "More…" task-find-transient-select-custom-category)))))
-
-(defun task-find-transient-select-custom-category ()
-  "Select a category from `task-find-categories' as the current kind.
-
-Does not run the search; use RET to execute.
-C-g while choosing cancels and returns to the transient menu."
-  (interactive)
-  (if (null task-find-categories)
-      (user-error "No category configured in `task-find-categories'")
-    (let* ((default
-             (when (and (stringp task-find--current-kind)
-                        (member task-find--current-kind task-find-categories))
-               task-find--current-kind))
-           (choice
-            (condition-case nil
-                (completing-read
-                 "Category: "
-                 task-find-categories
-                 nil t nil nil default)
-              (quit
-               (message "Category selection cancelled")
-               (transient-setup 'task-find-menu)
-               nil))))
-      (when (and choice (not (string-empty-p choice)))
-        (setq task-find--current-kind choice)
-        (message "Category: %s" choice)
-        (transient-setup 'task-find-menu)))))
+  (task-find-search kind (task-find--transient-tags-string) task-find--and-mode))
 
 (defun task-find--truncate (s max)
   "Return S truncated to MAX chars, adding … if needed."
@@ -835,15 +557,130 @@ C-g while choosing cancels and returns to the transient menu."
       (concat (substring s 0 max) "…")
     s))
 
-;; Helper for macro that builds the dynamic category list
+;;; ------------------------------------------------------------------
+;;; Transient suffix commands
+;;; ------------------------------------------------------------------
+
+(defun task-find-transient-select-all ()
+  "Select ALL categories."
+  (interactive)
+  (setq task-find--current-kind 'all)
+  (transient-setup 'task-find-menu))
+
+(defun task-find-transient-set-tags ()
+  "Set tag list (tag mode). C-g returns to menu."
+  (interactive)
+  (setq task-find--tag-input-mode 'tag)
+  (setq task-find--block-expr "")
+  (let* ((current (task-find--transient-tags-string))
+         (input
+          (condition-case nil
+              (read-string
+               "Tags (comma-separated, prefix tag with 're:' for regex, prefix with '!' to negate): "
+               current)
+            (quit
+             (transient-setup 'task-find-menu)
+             nil))))
+    (when input
+      (task-find--set-tags-from-string input)
+      (transient-setup 'task-find-menu))))
+
+(defun task-find-transient-toggle-and-or ()
+  "Toggle AND/OR (tag mode only)."
+  (interactive)
+  (if (eq task-find--tag-input-mode 'block)
+      (transient-setup 'task-find-menu)
+    (setq task-find--and-mode (not task-find--and-mode))
+    (transient-setup 'task-find-menu)))
+
+(defun task-find-transient-toggle-tag-mode ()
+  "Toggle between Tag mode and Block mode."
+  (interactive)
+  (setq task-find--tag-input-mode
+        (if (eq task-find--tag-input-mode 'tag) 'block 'tag))
+  (transient-setup 'task-find-menu))
+
+(defun task-find-transient-set-block-expr ()
+  "Edit block regex expression (block mode). C-g returns to menu."
+  (interactive)
+  (setq task-find--tag-input-mode 'block)
+  (let* ((current (string-trim (or task-find--block-expr "")))
+         (input
+          (condition-case nil
+              (read-string "Block expression (PCRE2, matches inside [...] ): " current)
+            (quit
+             (transient-setup 'task-find-menu)
+             nil))))
+    (when input
+      (setq task-find--block-expr (string-trim input))
+      (transient-setup 'task-find-menu))))
+
+(defun task-find-transient-run ()
+  "Run search using current category and current tag settings."
+  (interactive)
+  (task-find--search (or task-find--current-kind 'all)))
+
+(defun task-find-transient-load-saved ()
+  "Load a saved search into transient state (does not run)."
+  (interactive)
+  (let ((labels (task-find--saved-search-labels)))
+    (unless labels
+      (transient-setup 'task-find-menu)
+      (user-error "No saved searches configured."))
+    (let* ((label (completing-read "Saved search: " labels nil t))
+           (data  (task-find--find-saved-search label)))
+      (pcase-let ((`(,cat ,mode ,tags) data))
+        (setq task-find--current-kind (task-find--normalise-saved-kind cat)
+              task-find--and-mode     (eq mode 'and))
+        (task-find--set-tags-from-string tags)
+        (transient-setup 'task-find-menu)))))
+
+(defun task-find-transient-save-search (label)
+  "Save the current transient state as a named search."
+  (interactive
+   (list (read-string "Save search as label: ")))
+  (setq label (string-trim (or label "")))
+  (when (string-empty-p label)
+    (user-error "Label cannot be empty"))
+  (let* ((existing     (assoc label task-find-saved-searches))
+         (category-str (task-find--kind-to-saved-category task-find--current-kind))
+         (mode         (if task-find--and-mode 'and 'or))
+         (tags         (task-find--transient-tags-string))
+         (should-save  t))
+    (when (and existing
+               (not (yes-or-no-p (format "Saved search \"%s\" exists. Overwrite? " label))))
+      (setq should-save nil))
+    (when should-save
+      (setq task-find-saved-searches
+            (cons (list label category-str mode tags)
+                  (assoc-delete-all label task-find-saved-searches)))
+      (customize-save-variable 'task-find-saved-searches task-find-saved-searches)))
+  (transient-setup 'task-find-menu))
+
+(defun task-find-transient-delete-saved-search ()
+  "Delete a saved search chosen by label."
+  (interactive)
+  (let ((labels (task-find--saved-search-labels)))
+    (unless labels
+      (transient-setup 'task-find-menu)
+      (user-error "No saved searches to delete"))
+    (let* ((label (completing-read "Delete saved search: " labels nil t)))
+      (when (yes-or-no-p (format "Really delete saved search \"%s\"? " label))
+        (setq task-find-saved-searches
+              (assoc-delete-all label task-find-saved-searches))
+        (customize-save-variable 'task-find-saved-searches task-find-saved-searches))))
+  (transient-setup 'task-find-menu))
+
+;;; ------------------------------------------------------------------
+;;; Category menu dynamic entries (1–9 and optional More…)
+;;; ------------------------------------------------------------------
+
 (defun task-find--select-index (i)
   "Select category index I in `task-find-menu' and redisplay the menu."
   (when (nth i task-find-categories)
-    (setq task-find--current-kind i)
-    (message "Selected: %s" (nth i task-find-categories)))
+    (setq task-find--current-kind i))
   (transient-setup 'task-find-menu))
 
-;; Macro for generating the transient actions for selecting category indices.
 (eval-and-compile
   (defmacro task-find--define-select-functions ()
     "Define numeric selector commands for `task-find-menu'."
@@ -859,72 +696,162 @@ C-g while choosing cancels and returns to the transient menu."
                    (task-find--select-index ,i))
                 forms)))
            (nreverse forms))))
-  ;; Actually generate task-find-transient-select-0 .. -8
   (task-find--define-select-functions))
 
-(defun task-find-transient-save-search (label)
-  "Save the current transient state as a named search.
-
-Prompts for LABEL.  If a saved search with LABEL already exists,
-asks for confirmation before overwriting.
-
-The saved entry updates `task-find-saved-searches' and writes it
-via `customize-save-variable'."
-  (interactive
-   (list
-    (let* ((default (when (stringp task-find--current-kind)
-                      (unless (string-empty-p task-find--current-kind)
-                        task-find--current-kind))))
-      (read-string "Save search as label: " nil nil default))))
-  (setq label (string-trim (or label "")))
-  (when (string-empty-p label)
-    (user-error "Label cannot be empty"))
-  (let* ((existing    (assoc label task-find-saved-searches))
-         (category-str (task-find--kind-to-saved-category
-                        task-find--current-kind))
-         (mode        (if task-find--and-mode 'and 'or))
-         (tags        (task-find--transient-tags-string))
-         (should-save t))
-    (when (and existing
-               (not (yes-or-no-p
-                     (format "Saved search \"%s\" exists. Overwrite? " label))))
-      (setq should-save nil)
-      (message "Save cancelled"))
-    (when should-save
-      ;; Properly overwrite by deleting all entries with this label, then consing
-      ;; the new one at the front. `assoc-delete-all` uses `equal` for strings.
-      (setq task-find-saved-searches
-            (cons (list label category-str mode tags)
-                  (assoc-delete-all label task-find-saved-searches)))
-      (customize-save-variable 'task-find-saved-searches
-                               task-find-saved-searches)
-      (message "Saved search \"%s\" (category=%s, mode=%s, tags=%s)"
-               label category-str (if task-find--and-mode "AND" "OR") tags)))
-  (transient-setup 'task-find-menu))
-
-(defun task-find-transient-delete-saved-search ()
-  "Delete a saved search chosen by label.
-
-Shows a completion list of saved searches, asks for confirmation,
-then removes the entry and saves the updated value."
+(defun task-find-transient-select-custom-category ()
+  "Select a category from `task-find-categories'."
   (interactive)
-  (let ((labels (task-find--saved-search-labels)))
-    (unless labels
-      (transient-setup 'task-find-menu)
-      (user-error "No saved searches to delete"))
-    (let* ((label (completing-read "Delete saved search: " labels nil t))
-           (entry (assoc label task-find-saved-searches)))
-      (unless entry
-        (transient-setup 'task-find-menu)
-        (user-error "Saved search %S not found" label))
-      (when (yes-or-no-p (format "Really delete saved search \"%s\"? " label))
-        ;; Use `assoc-delete-all` so string labels actually match.
-        (setq task-find-saved-searches
-              (assoc-delete-all label task-find-saved-searches))
-        (customize-save-variable 'task-find-saved-searches
-                                 task-find-saved-searches)
-        (message "Deleted saved search \"%s\"" label))))
+  (if (null task-find-categories)
+      (user-error "No category configured in `task-find-categories'")
+    (let* ((default
+             (when (and (stringp task-find--current-kind)
+                        (member task-find--current-kind task-find-categories))
+               task-find--current-kind))
+           (choice
+            (condition-case nil
+                (completing-read "Category: " task-find-categories nil t nil nil default)
+              (quit
+               (transient-setup 'task-find-menu)
+               nil))))
+      (when (and choice (not (string-empty-p choice)))
+        (setq task-find--current-kind choice)
+        (transient-setup 'task-find-menu)))))
+
+(defun task-find--rebuild-menu-categories ()
+  "Rebuild numeric category bindings (1–9) for `task-find-menu'.
+
+Also adds/removes the \"More…\" entry depending on how many categories exist.
+
+Important: the \"More…\" key is \"M\" (capital) so it does not collide with
+the Tags mode toggle key \"m\"."
+  (dolist (key '("1" "2" "3" "4" "5" "6" "7" "8" "9"))
+    (transient-remove-suffix 'task-find-menu key))
+  (transient-remove-suffix 'task-find-menu "M")
+
+  (let ((max (min 9 (length task-find-categories)))
+        (anchor "0"))
+    (dotimes (i max)
+      (let* ((key (number-to-string (1+ i))) ; "1".."9"
+             (cmd (intern (format "task-find-transient-select-%d" i))))
+        (transient-append-suffix 'task-find-menu anchor
+          `(,key
+            ""
+            ,cmd
+            :if (lambda () (nth ,i task-find-categories))
+            :description (lambda () (nth ,i task-find-categories))))
+        (setq anchor key)))
+
+    (when (> (length task-find-categories) 9)
+      (transient-append-suffix 'task-find-menu anchor
+        '("M" "More…" task-find-transient-select-custom-category)))))
+
+;;; ------------------------------------------------------------------
+;;; Category add/remove
+;;; ------------------------------------------------------------------
+
+(defun task-find-transient-add-category ()
+  "Add a new task category to `task-find-categories' and return to the menu."
+  (interactive)
+  (let ((input
+         (condition-case nil
+             (read-string "New category (UPPERCASE, e.g. TODO): ")
+           (quit
+            (transient-setup 'task-find-menu)
+            nil))))
+    (when input
+      (let ((name (upcase (string-trim input))))
+        (cond
+         ((string-empty-p name)
+          (message "Category name cannot be empty"))
+         ((string-equal name "ALL")
+          (message "\"ALL\" is reserved and cannot be used as a category"))
+         ((member name task-find-categories)
+          (message "Category \"%s\" already exists" name))
+         (t
+          (let ((new-list (append task-find-categories (list name))))
+            (task-find--set-categories 'task-find-categories new-list)
+            (customize-save-variable 'task-find-categories new-list)
+            (task-find--rebuild-menu-categories)))))))
   (transient-setup 'task-find-menu))
+
+(defun task-find-transient-remove-category ()
+  "Remove an existing category from `task-find-categories' and return to the menu."
+  (interactive)
+  (if (null task-find-categories)
+      (progn
+        (transient-setup 'task-find-menu)
+        (message "No categories to remove"))
+    (let* ((default (when (and (stringp task-find--current-kind)
+                               (member task-find--current-kind task-find-categories))
+                      task-find--current-kind))
+           (choice
+            (condition-case nil
+                (completing-read "Remove category: " task-find-categories nil t nil nil default)
+              (quit
+               (transient-setup 'task-find-menu)
+               nil))))
+      (when (and choice (not (string-empty-p choice)))
+        (let ((name (string-trim choice)))
+          (when (yes-or-no-p (format "Really delete category \"%s\"? " name))
+            (let ((new-list (delete name (copy-sequence task-find-categories))))
+              (task-find--set-categories 'task-find-categories new-list)
+              (customize-save-variable 'task-find-categories new-list)
+              (when (or (and (stringp task-find--current-kind)
+                             (string-equal task-find--current-kind name))
+                        (and (numberp task-find--current-kind)
+                             (>= task-find--current-kind (length new-list))))
+                (setq task-find--current-kind 'all))
+              (task-find--rebuild-menu-categories))))))
+    (transient-setup 'task-find-menu)))
+
+;;; ------------------------------------------------------------------
+;;; Transient UI
+;;; ------------------------------------------------------------------
+
+;;;###autoload
+(transient-define-prefix task-find-menu ()
+  "Project task search using task-find and transient.
+
+0/1/2/... select which category scope to use.
+RET runs the search with the selected category and current tag settings."
+  ["Category"
+   :description (lambda () (format "Category: %s" (task-find--transient-kind-display)))
+   ("0" "ALL"             task-find-transient-select-all)
+   ;; 1–9 and optional "M More…" added dynamically by rebuild
+   ("n" "New category"    task-find-transient-add-category)
+   ("r" "Remove category" task-find-transient-remove-category)]
+
+  ["Tags"
+   :description
+   (lambda ()
+     (format "Tags: %s"
+             (task-find--truncate (task-find--transient-tags-display) 40)))
+
+   ;; TAG MODE entries
+   ("t" "Add/remove tags" task-find-transient-set-tags
+    :if (lambda () (eq task-find--tag-input-mode 'tag)))
+   ("&" "Toggle AND/OR"   task-find-transient-toggle-and-or
+    :if (lambda () (eq task-find--tag-input-mode 'tag)))
+   ("m" "Change to block mode" task-find-transient-toggle-tag-mode
+    :if (lambda () (eq task-find--tag-input-mode 'tag)))
+
+   ;; BLOCK MODE entries
+   ("b" "Edit block expression" task-find-transient-set-block-expr
+    :if (lambda () (eq task-find--tag-input-mode 'block)))
+   ("m" "Change to tag mode" task-find-transient-toggle-tag-mode
+    :if (lambda () (eq task-find--tag-input-mode 'block)))]
+
+  ["Save/load"
+   ("s" "Save current search" task-find-transient-save-search)
+   ("l" "Load saved search"   task-find-transient-load-saved)
+   ("d" "Delete saved search" task-find-transient-delete-saved-search)]
+
+  ["Run"
+   ("RET"   "Run search" task-find-transient-run)
+   ("M-RET" "Ignore and find all"
+    (lambda ()
+      (interactive)
+      (task-find-search 'all "" t)))])
 
 ;; Always rebuild numeric category shortcuts when opening the menu.
 (advice-add 'task-find-menu :before #'task-find--rebuild-menu-categories)
