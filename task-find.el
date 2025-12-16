@@ -520,8 +520,8 @@ Negated-only tags (e.g. \"!bob\") match:
   "Return human-readable summary for the transient Tags header."
   (if (eq task-find--tag-input-mode 'block)
       (if (string-empty-p (string-trim (or task-find--block-expr "")))
-          "BLOCK: (none)"
-        (format "BLOCK: %s" (string-trim task-find--block-expr)))
+          "[BLOCK] (none)"
+        (format "[BLOCK] %s" (string-trim task-find--block-expr)))
     (if task-find--current-tags
         (mapconcat #'identity task-find--current-tags
                    (if task-find--and-mode " AND " " OR "))
@@ -576,7 +576,11 @@ Otherwise switch to tag mode and parse comma-separated tags."
          (input
           (condition-case nil
               (read-string
-               "Tags (comma-separated, prefix tag with 're:' for regex, prefix with '!' to negate): "
+	       "Tags (comma-separated):
+  re:foo   match using regex
+  !bar     negate tag
+  !re:foo  negate regex tab
+"
                current)
             (quit
              (transient-setup 'task-find-menu)
@@ -607,7 +611,10 @@ Otherwise switch to tag mode and parse comma-separated tags."
   (let* ((current (string-trim (or task-find--block-expr "")))
          (input
           (condition-case nil
-              (read-string "Block expression (PCRE2, matches inside [...] ): " current)
+              (read-string "Block expression:
+  - PCRE2 regex
+  - matches inside [...]
+" current)
             (quit
              (transient-setup 'task-find-menu)
              nil))))
