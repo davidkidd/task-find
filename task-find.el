@@ -579,7 +579,7 @@ Otherwise switch to tag mode and parse comma-separated tags."
 	       "Tags (comma-separated):
   re:foo   match using regex
   !bar     negate tag
-  !re:foo  negate regex tab
+  !re:foo  negate regex tag
 "
                current)
             (quit
